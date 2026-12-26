@@ -227,7 +227,6 @@ namespace Coflnet.Sky.Commands.MC
                 if (UserId.Value != default)
                     Console.WriteLine("UserId was recovered");
             }
-            UserId.ShouldPreventUpdate = ReconnectForOtherAccount;
             if (UserId.Value == default)
             {
                 using var waitLogin = socket.CreateActivity("waitLogin", ConSpan);
@@ -241,6 +240,7 @@ namespace Coflnet.Sky.Commands.MC
             else
             {
                 using var sub2SettingsSpan = socket.CreateActivity("sub2Settings", ConSpan);
+                FollowAccountSwitch(UserId);
                 await SubToSettings(UserId);
             }
             if (AbortIfDisposed())
@@ -530,21 +530,15 @@ namespace Coflnet.Sky.Commands.MC
         public bool IsSignedOut => AccountUserId == null;
 
         /// <summary>
-        /// Everything loaded for a connection belongs to one account, so a login with another one is not applied to it.
-        /// The connection is closed instead, the mod reconnects and loads the new account
+        /// Loads the other account when one is authorized for a connection that is already signed in
         /// </summary>
-        internal bool ReconnectForOtherAccount(string userId)
+        internal void FollowAccountSwitch(SelfUpdatingValue<string> userId)
         {
-            if (userId == null || IsSignedOut || userId == AccountUserId)
-                return false;
-            _ = socket.TryAsyncTimes(async () =>
+            userId.OnChange += newUser =>
             {
-                socket.Dialog(db => db.MsgLine("You logged in with another account, reconnecting to load it"));
-                // the login is published before it is stored, an instant reconnect could load the old account again
-                await Task.Delay(500);
-                socket.Close();
-            }, "switching account", 1);
-            return true;
+                if (newUser != null && newUser != AccountUserId)
+                    Task.Run(() => SubToSettings(newUser));
+            };
         }
 
         /// <summary>
@@ -979,9 +973,19 @@ namespace Coflnet.Sky.Commands.MC
             }
             Activity.Current.Log("got settings");
             var createdAccountInfo = await SelfUpdatingValue<AccountInfo>.Create(userId, "accountInfo", () => new AccountInfo() { UserId = userId });
+            var switchedAccount = AccountInfo?.Value?.UserId is { } previous && previous != userId;
             ReplaceValue(ref AccountInfo, createdAccountInfo);
             if (AbortSubToSettings())
                 return;
+            if (switchedAccount)
+            {
+                // verification, tier and welcome belong to the previous account
+                SessionInfo.VerifiedMc = false;
+                SessionInfo.MinecraftUuids = new();
+                VerificationHandler = new VerificationHandler(socket);
+                SessionInfo.SentWelcome = false;
+                TierManager?.InvalidateCache();
+            }
             OnLogin?.Invoke(this, userId);
             RaiseValuesReplaced();
             Activity.Current.Log("got accountInfo");
